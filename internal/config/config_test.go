@@ -28,7 +28,7 @@ func TestLoad_Defaults(t *testing.T) {
 		{"Env", cfg.Env, "development"},
 		{"DatabasePath", cfg.DatabasePath, "./calorie-count.db"},
 		{"OllamaAPIURL", cfg.OllamaAPIURL, "http://localhost:11434"},
-		{"OllamaModel", cfg.OllamaModel, "qwen3-vision:latest"},
+		{"OllamaModel", cfg.OllamaModel, "qwen2.5vl:7b"},
 	}
 
 	for _, tt := range tests {
