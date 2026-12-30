@@ -66,7 +66,25 @@ type ollamaChatRequest struct {
 	Model    string          `json:"model"`
 	Messages []ollamaMessage `json:"messages"`
 	Stream   bool            `json:"stream"`
+	// Think disables reasoning/chain-of-thought output for models that
+	// support it (e.g. the qwen3-vl family). This task is a direct
+	// classification, not something that benefits from extended
+	// reasoning, and thinking tokens add real latency for no gain here.
+	Think   bool          `json:"think"`
+	Options ollamaOptions `json:"options"`
 }
+
+// ollamaOptions caps the per-request context window. Without an explicit
+// num_ctx, Ollama allocates KV-cache sized to the model's native max
+// context (262144 tokens for qwen3-vl) even though a food-logging
+// conversation with one image never approaches that — ballooning memory
+// and latency for no benefit. 8192 comfortably covers the system prompt,
+// one image, and several retry/clarification turns.
+type ollamaOptions struct {
+	NumCtx int `json:"num_ctx"`
+}
+
+const defaultNumCtx = 8192
 
 type ollamaChatResponse struct {
 	Model   string        `json:"model"`
@@ -428,6 +446,8 @@ func (s *aiServiceImpl) chat(ctx context.Context, messages []ollamaMessage) (*ol
 		Model:    s.cfg.OllamaModel,
 		Messages: messages,
 		Stream:   false,
+		Think:    false,
+		Options:  ollamaOptions{NumCtx: defaultNumCtx},
 	}
 
 	data, err := json.Marshal(reqBody)

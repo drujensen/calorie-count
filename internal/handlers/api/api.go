@@ -145,6 +145,7 @@ func (h *APIHandler) PhotoLogEntry(w http.ResponseWriter, r *http.Request) {
 		mimeType = http.DetectContentType(sniff[:n])
 
 		allBytes := append(sniff[:n:n], func() []byte { b, _ := io.ReadAll(file); return b }()...)
+		allBytes, mimeType = downscaleImage(allBytes, mimeType)
 		imageBase64 = base64.StdEncoding.EncodeToString(allBytes)
 	}
 
