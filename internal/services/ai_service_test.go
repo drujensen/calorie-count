@@ -14,8 +14,8 @@ import (
 // newTestAIService creates an AIService pointed at the given mock server URL.
 func newTestAIService(serverURL string) AIService {
 	cfg := &config.Config{
-		OllamaAPIURL: serverURL,
-		OllamaModel:  "qwen3-vision:latest",
+		AIBaseURL: serverURL,
+		AIModel:   "test-model",
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	_ = cancel // caller responsible for lifetime; we cancel immediately for tests
@@ -25,15 +25,25 @@ func newTestAIService(serverURL string) AIService {
 
 // --- helpers ---
 
-func makeTextResponse(content string) ollamaChatResponse {
-	return ollamaChatResponse{
-		Model:   "qwen3-vision:latest",
-		Message: ollamaMessage{Role: "assistant", Content: content},
-		Done:    true,
-	}
+type testChoice struct {
+	Message struct {
+		Role    string `json:"role"`
+		Content string `json:"content"`
+	} `json:"message"`
 }
 
-func makeLogJSONResponse(foodName string, calories int) ollamaChatResponse {
+type testChatResponse struct {
+	Choices []testChoice `json:"choices"`
+}
+
+func makeTextResponse(content string) testChatResponse {
+	resp := testChatResponse{Choices: []testChoice{{}}}
+	resp.Choices[0].Message.Role = "assistant"
+	resp.Choices[0].Message.Content = content
+	return resp
+}
+
+func makeLogJSONResponse(foodName string, calories int) testChatResponse {
 	content, _ := json.Marshal(map[string]interface{}{
 		"logs": []map[string]interface{}{
 			{
@@ -62,11 +72,9 @@ func serveJSON(t *testing.T, v interface{}) http.HandlerFunc {
 
 // --- IsAvailable tests ---
 
-func TestAIService_IsAvailable_WhenOllamaUp(t *testing.T) {
+func TestAIService_IsAvailable_WhenProviderUp(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/tags" {
-			w.WriteHeader(http.StatusOK)
-		}
+		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
 
@@ -76,7 +84,7 @@ func TestAIService_IsAvailable_WhenOllamaUp(t *testing.T) {
 	}
 }
 
-func TestAIService_IsAvailable_WhenOllamaDown(t *testing.T) {
+func TestAIService_IsAvailable_WhenProviderDown(t *testing.T) {
 	// Use a server that we immediately close so connections fail.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	url := srv.URL
@@ -94,10 +102,10 @@ func TestAIService_StartSession_ImmediateToolCall(t *testing.T) {
 	resp := makeLogJSONResponse("Apple", 95)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/api/tags":
-			w.WriteHeader(http.StatusOK)
-		case "/api/chat":
+		case "/chat/completions":
 			serveJSON(t, resp)(w, r)
+		default:
+			w.WriteHeader(http.StatusOK)
 		}
 	}))
 	defer srv.Close()
@@ -144,10 +152,10 @@ func TestAIService_StartSession_ClarifyingQuestion(t *testing.T) {
 	resp := makeTextResponse("How large is the serving size?")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/api/tags":
-			w.WriteHeader(http.StatusOK)
-		case "/api/chat":
+		case "/chat/completions":
 			serveJSON(t, resp)(w, r)
+		default:
+			w.WriteHeader(http.StatusOK)
 		}
 	}))
 	defer srv.Close()
@@ -187,9 +195,7 @@ func TestAIService_Continue_AnswerLeadsToToolCall(t *testing.T) {
 	callCount := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/api/tags":
-			w.WriteHeader(http.StatusOK)
-		case "/api/chat":
+		case "/chat/completions":
 			callCount++
 			if callCount == 1 {
 				// First call: return a clarifying question
@@ -198,6 +204,8 @@ func TestAIService_Continue_AnswerLeadsToToolCall(t *testing.T) {
 				// Second call: return a tool call
 				serveJSON(t, makeLogJSONResponse("Banana", 105))(w, r)
 			}
+		default:
+			w.WriteHeader(http.StatusOK)
 		}
 	}))
 	defer srv.Close()
@@ -244,8 +252,8 @@ func TestAIService_Continue_UnknownSession(t *testing.T) {
 
 func TestAIService_SessionCleanup(t *testing.T) {
 	cfg := &config.Config{
-		OllamaAPIURL: "http://localhost:11434",
-		OllamaModel:  "qwen3-vision:latest",
+		AIBaseURL: "http://localhost:11434",
+		AIModel:   "test-model",
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

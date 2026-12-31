@@ -9,7 +9,7 @@ import (
 
 func TestLoad_Defaults(t *testing.T) {
 	// Ensure env vars are unset so we test defaults.
-	for _, key := range []string{"PORT", "ENV", "DATABASE_PATH", "OLLAMA_API_URL", "OLLAMA_MODEL"} {
+	for _, key := range []string{"PORT", "ENV", "DATABASE_PATH", "AI_BASE_URL", "AI_MODEL", "AI_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY"} {
 		t.Setenv(key, "")
 		os.Unsetenv(key) //nolint:errcheck
 	}
@@ -27,8 +27,9 @@ func TestLoad_Defaults(t *testing.T) {
 		{"Port", cfg.Port, "8080"},
 		{"Env", cfg.Env, "development"},
 		{"DatabasePath", cfg.DatabasePath, "./calorie-count.db"},
-		{"OllamaAPIURL", cfg.OllamaAPIURL, "http://localhost:11434"},
-		{"OllamaModel", cfg.OllamaModel, "qwen2.5vl:7b"},
+		{"AIBaseURL", cfg.AIBaseURL, "https://api.deepseek.com"},
+		{"AIModel", cfg.AIModel, "deepseek-flash"},
+		{"AIAPIKey", cfg.AIAPIKey, ""},
 	}
 
 	for _, tt := range tests {
@@ -41,11 +42,14 @@ func TestLoad_Defaults(t *testing.T) {
 }
 
 func TestLoad_EnvOverrides(t *testing.T) {
+	os.Unsetenv("DEEPSEEK_API_KEY") //nolint:errcheck
+	os.Unsetenv("OPENAI_API_KEY")   //nolint:errcheck
 	t.Setenv("PORT", "9090")
 	t.Setenv("ENV", "production")
 	t.Setenv("DATABASE_PATH", "/data/app.db")
-	t.Setenv("OLLAMA_API_URL", "http://remote:11434")
-	t.Setenv("OLLAMA_MODEL", "llama3-custom")
+	t.Setenv("AI_BASE_URL", "http://remote:11434/v1")
+	t.Setenv("AI_MODEL", "llama3-custom")
+	t.Setenv("AI_API_KEY", "test-key-123")
 
 	cfg, err := config.Load()
 	if err != nil {
@@ -60,8 +64,9 @@ func TestLoad_EnvOverrides(t *testing.T) {
 		{"Port", cfg.Port, "9090"},
 		{"Env", cfg.Env, "production"},
 		{"DatabasePath", cfg.DatabasePath, "/data/app.db"},
-		{"OllamaAPIURL", cfg.OllamaAPIURL, "http://remote:11434"},
-		{"OllamaModel", cfg.OllamaModel, "llama3-custom"},
+		{"AIBaseURL", cfg.AIBaseURL, "http://remote:11434/v1"},
+		{"AIModel", cfg.AIModel, "llama3-custom"},
+		{"AIAPIKey", cfg.AIAPIKey, "test-key-123"},
 	}
 
 	for _, tt := range tests {
@@ -70,5 +75,20 @@ func TestLoad_EnvOverrides(t *testing.T) {
 				t.Errorf("got %q, want %q", tt.got, tt.want)
 			}
 		})
+	}
+}
+
+func TestLoad_APIKeyFallsBackToProviderSpecificEnvVar(t *testing.T) {
+	os.Unsetenv("AI_API_KEY")     //nolint:errcheck
+	os.Unsetenv("OPENAI_API_KEY") //nolint:errcheck
+	t.Setenv("DEEPSEEK_API_KEY", "deepseek-key-456")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("Load() returned unexpected error: %v", err)
+	}
+
+	if cfg.AIAPIKey != "deepseek-key-456" {
+		t.Errorf("AIAPIKey = %q, want fallback to DEEPSEEK_API_KEY value", cfg.AIAPIKey)
 	}
 }

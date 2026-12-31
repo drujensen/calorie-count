@@ -31,8 +31,8 @@ func newTestServer(t *testing.T) *httptest.Server {
 		Port:         "0",
 		Env:          "test",
 		DatabasePath: ":memory:",
-		OllamaAPIURL: "http://127.0.0.1:0", // unreachable — AI unavailable
-		OllamaModel:  "test",
+		AIBaseURL:    "http://127.0.0.1:0", // unreachable — AI unavailable
+		AIModel:      "test",
 	}
 
 	database, err := db.Open(cfg.DatabasePath)

@@ -20,7 +20,10 @@ import (
 	"github.com/drujensen/calorie-count/internal/models"
 )
 
-// AIService manages AI-driven food photo logging sessions via Ollama.
+// AIService manages AI-driven food photo logging sessions via an
+// OpenAI-compatible chat completions API. Any provider that speaks that
+// wire format — DeepSeek, OpenAI, Ollama's /v1 endpoint, etc. — works by
+// pointing AIBaseURL/AIAPIKey/AIModel at it.
 type AIService interface {
 	// StartSession begins a logging session. imageBase64 may be empty for
 	// text-only descriptions. description may be empty for photo-only.
@@ -40,7 +43,7 @@ type AIService interface {
 type conversation struct {
 	userID    int
 	logDate   time.Time // override logged_at; zero means use current time
-	messages  []ollamaMessage
+	messages  []chatMessage
 	createdAt time.Time
 	result    []*models.LogEntry
 	done      bool
@@ -54,42 +57,38 @@ type aiServiceImpl struct {
 	mu         sync.RWMutex
 }
 
-// --- Ollama API structures ---
+// --- OpenAI-compatible chat completions wire format ---
 
-type ollamaMessage struct {
-	Role    string   `json:"role"`
-	Content string   `json:"content"`
-	Images  []string `json:"images,omitempty"`
+// chatMessage.Content is either a plain string (system/assistant/text-only
+// user messages) or a []contentPart (a user message that attaches an image).
+type chatMessage struct {
+	Role    string `json:"role"`
+	Content any    `json:"content"`
 }
 
-type ollamaChatRequest struct {
-	Model    string          `json:"model"`
-	Messages []ollamaMessage `json:"messages"`
-	Stream   bool            `json:"stream"`
-	// Think disables reasoning/chain-of-thought output for models that
-	// support it (e.g. the qwen3-vl family). This task is a direct
-	// classification, not something that benefits from extended
-	// reasoning, and thinking tokens add real latency for no gain here.
-	Think   bool          `json:"think"`
-	Options ollamaOptions `json:"options"`
+type contentPart struct {
+	Type     string        `json:"type"`
+	Text     string        `json:"text,omitempty"`
+	ImageURL *imageURLPart `json:"image_url,omitempty"`
 }
 
-// ollamaOptions caps the per-request context window. Without an explicit
-// num_ctx, Ollama allocates KV-cache sized to the model's native max
-// context (262144 tokens for qwen3-vl) even though a food-logging
-// conversation with one image never approaches that — ballooning memory
-// and latency for no benefit. 8192 comfortably covers the system prompt,
-// one image, and several retry/clarification turns.
-type ollamaOptions struct {
-	NumCtx int `json:"num_ctx"`
+type imageURLPart struct {
+	URL string `json:"url"`
 }
 
-const defaultNumCtx = 8192
+type chatCompletionRequest struct {
+	Model    string        `json:"model"`
+	Messages []chatMessage `json:"messages"`
+	Stream   bool          `json:"stream"`
+}
 
-type ollamaChatResponse struct {
-	Model   string        `json:"model"`
-	Message ollamaMessage `json:"message"`
-	Done    bool          `json:"done"`
+type chatCompletionResponse struct {
+	Choices []struct {
+		Message struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"message"`
+	} `json:"choices"`
 }
 
 const systemPrompt = `You are a nutrition assistant helping track calorie intake. Log food immediately — almost never ask questions.
@@ -152,9 +151,12 @@ func (s *aiServiceImpl) removeExpiredSessions() {
 	}
 }
 
-// IsAvailable checks whether the Ollama server is reachable.
+// IsAvailable checks whether the configured AI provider is reachable. Any
+// completed HTTP round trip — even a 4xx from a path this provider doesn't
+// serve at the root — counts as "available"; only a network-level failure
+// (DNS, connection refused, timeout) means the provider is down.
 func (s *aiServiceImpl) IsAvailable(ctx context.Context) bool {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.cfg.OllamaAPIURL+"/api/tags", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.cfg.AIBaseURL, nil)
 	if err != nil {
 		return false
 	}
@@ -163,10 +165,34 @@ func (s *aiServiceImpl) IsAvailable(ctx context.Context) bool {
 		return false
 	}
 	resp.Body.Close() //nolint:errcheck
-	return resp.StatusCode == http.StatusOK
+	return true
 }
 
 const retryMsg = `Your previous response was not valid JSON or was missing nutritional data. Please provide the data in the required JSON format: {"logs":[...]}. Ensure you set "zero_cal":true for zero-calorie items and provide realistic non-zero values for all other foods.`
+
+// buildUserMessage constructs a user chat message, attaching the image (as
+// a data URI) alongside the text when one is provided.
+func buildUserMessage(imageBase64, mimeType, text string) chatMessage {
+	if imageBase64 == "" {
+		return chatMessage{Role: "user", Content: text}
+	}
+	if mimeType == "" {
+		mimeType = "image/jpeg"
+	}
+	parts := []contentPart{
+		{Type: "text", Text: text},
+		{Type: "image_url", ImageURL: &imageURLPart{URL: "data:" + mimeType + ";base64," + imageBase64}},
+	}
+	return chatMessage{Role: "user", Content: parts}
+}
+
+// contentText returns the plain text of a chat message's content. Assistant
+// messages we build from API responses always hold a string; this is a
+// defensive accessor for that invariant.
+func contentText(m chatMessage) string {
+	text, _ := m.Content.(string)
+	return text
+}
 
 // StartSession begins a food logging session with an optional image and/or text description.
 // At least one of imageBase64 or description must be non-empty.
@@ -177,27 +203,26 @@ func (s *aiServiceImpl) StartSession(ctx context.Context, userID int, imageBase6
 		return "", "", false, fmt.Errorf("generating session ID: %w", err)
 	}
 
-	userMsg := ollamaMessage{Role: "user"}
-	if imageBase64 != "" && description != "" {
-		userMsg.Content = "Please identify the food in this image and help me log it. " + description
-		userMsg.Images = []string{imageBase64}
-	} else if imageBase64 != "" {
-		userMsg.Content = "Please identify the food in this image and help me log it."
-		userMsg.Images = []string{imageBase64}
-	} else {
-		userMsg.Content = description
+	var text string
+	switch {
+	case imageBase64 != "" && description != "":
+		text = "Please identify the food in this image and help me log it. " + description
+	case imageBase64 != "":
+		text = "Please identify the food in this image and help me log it."
+	default:
+		text = description
 	}
 
-	msgs := []ollamaMessage{
+	msgs := []chatMessage{
 		{Role: "system", Content: systemPrompt},
-		userMsg,
+		buildUserMessage(imageBase64, mimeType, text),
 	}
 
 	resp, err := s.chat(ctx, msgs)
 	if err != nil {
-		return "", "", false, fmt.Errorf("calling Ollama: %w", err)
+		return "", "", false, fmt.Errorf("calling AI provider: %w", err)
 	}
-	msgs = append(msgs, resp.Message)
+	msgs = append(msgs, resp)
 
 	conv := &conversation{
 		userID:    userID,
@@ -209,18 +234,18 @@ func (s *aiServiceImpl) StartSession(ctx context.Context, userID int, imageBase6
 	// Try to parse the initial response; retry up to 2 more times if JSON is invalid.
 	for i := 0; i < 3; i++ {
 		if i > 0 {
-			conv.messages = append(conv.messages, ollamaMessage{Role: "user", Content: retryMsg})
+			conv.messages = append(conv.messages, chatMessage{Role: "user", Content: retryMsg})
 			resp, err = s.chat(ctx, conv.messages)
 			if err != nil {
 				s.mu.Lock()
 				s.sessions[sessionID] = conv
 				s.mu.Unlock()
-				return "", "", false, fmt.Errorf("calling Ollama on retry: %w", err)
+				return "", "", false, fmt.Errorf("calling AI provider on retry: %w", err)
 			}
-			conv.messages = append(conv.messages, resp.Message)
+			conv.messages = append(conv.messages, resp)
 		}
 
-		entries, confirmMsg, parseErr := parseLogEntries(resp.Message.Content, userID)
+		entries, confirmMsg, parseErr := parseLogEntries(contentText(resp), userID)
 		if parseErr == nil {
 			if !logDate.IsZero() {
 				for _, e := range entries {
@@ -241,13 +266,14 @@ func (s *aiServiceImpl) StartSession(ctx context.Context, userID int, imageBase6
 	s.sessions[sessionID] = conv
 	s.mu.Unlock()
 
-	if strings.Contains(resp.Message.Content, "{") || strings.Contains(resp.Message.Content, "[") {
+	respContent := contentText(resp)
+	if strings.Contains(respContent, "{") || strings.Contains(respContent, "[") {
 		return sessionID, "I wasn't able to estimate the nutritional values. Could you provide more details about the food?", false, nil
 	}
-	return sessionID, resp.Message.Content, false, nil
+	return sessionID, respContent, false, nil
 }
 
-// Continue sends a user answer back to Ollama and returns the next message.
+// Continue sends a user answer back to the AI provider and returns the next message.
 // When done=true, entries are the LogEntries that the caller should persist.
 func (s *aiServiceImpl) Continue(ctx context.Context, sessionID string, userAnswer string) (string, bool, []*models.LogEntry, error) {
 	s.mu.RLock()
@@ -261,17 +287,17 @@ func (s *aiServiceImpl) Continue(ctx context.Context, sessionID string, userAnsw
 		return "Entry already logged.", true, conv.result, nil
 	}
 
-	conv.messages = append(conv.messages, ollamaMessage{
+	conv.messages = append(conv.messages, chatMessage{
 		Role:    "user",
 		Content: userAnswer,
 	})
 
-	var lastResp *ollamaChatResponse
+	var lastResp chatMessage
 	var lastErr error
 
 	for i := 0; i < 3; i++ {
 		if i > 0 {
-			conv.messages = append(conv.messages, ollamaMessage{Role: "user", Content: retryMsg})
+			conv.messages = append(conv.messages, chatMessage{Role: "user", Content: retryMsg})
 		}
 
 		resp, err := s.chat(ctx, conv.messages)
@@ -280,9 +306,9 @@ func (s *aiServiceImpl) Continue(ctx context.Context, sessionID string, userAnsw
 			continue
 		}
 		lastResp = resp
-		conv.messages = append(conv.messages, resp.Message)
+		conv.messages = append(conv.messages, resp)
 
-		entries, confirmMsg, parseErr := parseLogEntries(resp.Message.Content, conv.userID)
+		entries, confirmMsg, parseErr := parseLogEntries(contentText(resp), conv.userID)
 		if parseErr == nil {
 			if !conv.logDate.IsZero() {
 				for _, e := range entries {
@@ -297,13 +323,14 @@ func (s *aiServiceImpl) Continue(ctx context.Context, sessionID string, userAnsw
 		slog.Warn("LLM JSON parsing failed, retrying", "attempt", i+1, "error", parseErr)
 	}
 
-	if lastResp == nil {
+	if lastResp.Role == "" {
 		return "", false, nil, lastErr
 	}
-	if strings.Contains(lastResp.Message.Content, "{") || strings.Contains(lastResp.Message.Content, "[") {
+	lastContent := contentText(lastResp)
+	if strings.Contains(lastContent, "{") || strings.Contains(lastContent, "[") {
 		return "I wasn't able to estimate the nutritional values. Could you provide more details about the food?", false, nil, nil
 	}
-	return lastResp.Message.Content, false, nil, nil
+	return lastContent, false, nil, nil
 }
 
 // GetResult returns the stored LogEntries for a completed session, or nil.
@@ -347,19 +374,19 @@ IMPORTANT: Always provide realistic estimates for ALL of protein_g, fat_g, and c
 Respond with only this JSON, filling in the correct values:
 {"logs": [{"food_name": "string", "calories": integer, "protein_g": float, "fat_g": float, "carbs_g": float, "amount": float, "unit": "string"}]}`
 
-	msgs := []ollamaMessage{
+	msgs := []chatMessage{
 		{Role: "system", Content: correctPrompt},
 		{Role: "user", Content: userMsg},
 	}
 
 	resp, err := s.chat(ctx, msgs)
 	if err != nil {
-		return nil, fmt.Errorf("calling Ollama: %w", err)
+		return nil, fmt.Errorf("calling AI provider: %w", err)
 	}
 
-	entries, _, parseErr := parseLogEntries(resp.Message.Content, original.UserID)
+	entries, _, parseErr := parseLogEntries(contentText(resp), original.UserID)
 	if parseErr != nil || len(entries) == 0 {
-		return nil, fmt.Errorf("AI did not return valid nutritional JSON: %s", resp.Message.Content)
+		return nil, fmt.Errorf("AI did not return valid nutritional JSON: %s", contentText(resp))
 	}
 	return entries[0], nil
 }
@@ -440,44 +467,49 @@ func buildEntries(items []logItem, userID int) ([]*models.LogEntry, string, erro
 	return entries, msg, nil
 }
 
-// chat sends a request to the Ollama /api/chat endpoint and returns the response.
-func (s *aiServiceImpl) chat(ctx context.Context, messages []ollamaMessage) (*ollamaChatResponse, error) {
-	reqBody := ollamaChatRequest{
-		Model:    s.cfg.OllamaModel,
+// chat sends a request to the provider's /chat/completions endpoint and
+// returns the assistant's reply message.
+func (s *aiServiceImpl) chat(ctx context.Context, messages []chatMessage) (chatMessage, error) {
+	reqBody := chatCompletionRequest{
+		Model:    s.cfg.AIModel,
 		Messages: messages,
 		Stream:   false,
-		Think:    false,
-		Options:  ollamaOptions{NumCtx: defaultNumCtx},
 	}
 
 	data, err := json.Marshal(reqBody)
 	if err != nil {
-		return nil, fmt.Errorf("marshalling request: %w", err)
+		return chatMessage{}, fmt.Errorf("marshalling request: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.OllamaAPIURL+"/api/chat", bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.AIBaseURL+"/chat/completions", bytes.NewReader(data))
 	if err != nil {
-		return nil, fmt.Errorf("creating request: %w", err)
+		return chatMessage{}, fmt.Errorf("creating request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if s.cfg.AIAPIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+s.cfg.AIAPIKey)
+	}
 
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("HTTP request: %w", err)
+		return chatMessage{}, fmt.Errorf("HTTP request: %w", err)
 	}
 	defer resp.Body.Close() //nolint:errcheck
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		slog.Error("Ollama error", "status", resp.StatusCode, "body", string(body), "model", s.cfg.OllamaModel, "url", s.cfg.OllamaAPIURL)
-		return nil, fmt.Errorf("Ollama returned status %d: %s", resp.StatusCode, string(body))
+		slog.Error("AI provider error", "status", resp.StatusCode, "body", string(body), "model", s.cfg.AIModel, "url", s.cfg.AIBaseURL)
+		return chatMessage{}, fmt.Errorf("AI provider returned status %d: %s", resp.StatusCode, string(body))
 	}
 
-	var chatResp ollamaChatResponse
+	var chatResp chatCompletionResponse
 	if err := json.NewDecoder(resp.Body).Decode(&chatResp); err != nil {
-		return nil, fmt.Errorf("decoding response: %w", err)
+		return chatMessage{}, fmt.Errorf("decoding response: %w", err)
 	}
-	return &chatResp, nil
+	if len(chatResp.Choices) == 0 {
+		return chatMessage{}, errors.New("AI provider returned no choices")
+	}
+	return chatMessage{Role: "assistant", Content: chatResp.Choices[0].Message.Content}, nil
 }
 
 // generateSessionID returns a hex-encoded 8-byte random session ID.
